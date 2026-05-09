@@ -1,0 +1,864 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>5 ночей у Альберта Эйнштейна (Enhanced Horror)</title>
+    <style>
+        :root { --bg: #0a0a0a; }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: #000; display: flex; justify-content: center; align-items: center;
+            height: 100vh; font-family: 'Courier New', monospace; overflow: hidden;
+            user-select: none; -webkit-user-select: none;
+        }
+        #game-container { position: relative; width: 950px; height: 580px; }
+        canvas {
+            display: block; border: 3px solid #333; border-radius: 4px;
+            cursor: default; background: #0d0d0d;
+        }
+        #overlay {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            pointer-events: none; display: flex; align-items: center; justify-content: center;
+        }
+        #overlay.active { pointer-events: all; }
+        #message {
+            color: #fff; font-size: 28px; text-align: center;
+            background: rgba(0, 0, 0, 0.9); padding: 30px 50px; border-radius: 12px;
+            border: 2px solid #555; display: none; letter-spacing: 2px;
+        }
+        #message.visible { display: block; }
+        #message .title { font-size: 36px; font-weight: bold; color: #ffcc00; margin-bottom: 10px; }
+        #message .sub { font-size: 16px; color: #aaa; margin-top: 8px; line-height: 1.5; }
+        #message button {
+            margin-top: 18px; padding: 12px 35px; font-size: 18px; cursor: pointer;
+            background: #c0392b; color: #fff; border: 2px solid #e74c3c; border-radius: 6px;
+            letter-spacing: 1px; font-family: 'Courier New', monospace; transition: all 0.2s;
+        }
+        #message button:hover { background: #e74c3c; box-shadow: 0 0 20px rgba(231, 76, 60, 0.6); }
+    </style>
+</head>
+<body>
+<div id="game-container">
+    <canvas id="gameCanvas"></canvas>
+    <div id="overlay"><div id="message"></div></div>
+</div>
+
+<script>
+    (function() {
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const overlay = document.getElementById('overlay');
+        const messageDiv = document.getElementById('message');
+
+        canvas.width = 950; canvas.height = 580;
+        const W = canvas.width; const H = canvas.height;
+
+        // ──────────────────────────── AUDIO ────────────────────────────
+        let audioCtx = null;
+        function initAudio() {
+            if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+        }
+        function playTone(freq, dur, type='square', vol=0.1) {
+            if (!audioCtx) return;
+            try {
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.type = type; osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+                gain.gain.setValueAtTime(vol, audioCtx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+                osc.connect(gain); gain.connect(audioCtx.destination);
+                osc.start(); osc.stop(audioCtx.currentTime + dur);
+            } catch(e) {}
+        }
+        function playNoise(dur, vol=0.08) {
+            if (!audioCtx) return;
+            try {
+                const bufSize = audioCtx.sampleRate * dur;
+                const buf = audioCtx.createBuffer(1, bufSize, audioCtx.sampleRate);
+                const data = buf.getChannelData(0);
+                for (let i=0; i<bufSize; i++) data[i] = (Math.random()*2-1)*vol;
+                const src = audioCtx.createBufferSource(); src.buffer = buf;
+                const gain = audioCtx.createGain();
+                gain.gain.setValueAtTime(vol, audioCtx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime+dur);
+                src.connect(gain); gain.connect(audioCtx.destination); src.start();
+            } catch(e) {}
+        }
+        function playJumpscareSound() {
+            for (let i=0; i<6; i++) setTimeout(()=>{ playTone(60+Math.random()*300,0.3,'sawtooth',0.4); playNoise(0.4,0.45); }, i*60);
+            playTone(25,1.8,'sawtooth',0.45); playNoise(2.0,0.5);
+        }
+        function playDoorSound() { playTone(50,0.4,'triangle',0.1); playNoise(0.3,0.07); }
+        function playLightSound() { playTone(240,0.18,'sine',0.05); }
+        function playStepSound() { playTone(28,0.18,'sine',0.06); playNoise(0.1,0.03); }
+        function playVentLightSound() { playTone(300,0.1,'sine',0.06); playTone(200,0.15,'triangle',0.04); }
+        function playWinSound() {
+            playTone(523,0.2,'sine',0.1);
+            setTimeout(()=>playTone(659,0.2,'sine',0.1),200);
+            setTimeout(()=>playTone(784,0.4,'sine',0.12),400);
+        }
+        // фоновый эмбиент
+        let ambientInterval = null;
+        function startAmbient() {
+            if (ambientInterval) return;
+            ambientInterval = setInterval(() => {
+                if (gameState === STATE.PLAYING || gameState === STATE.CAMERAS) {
+                    playTone(15, 1.2, 'sine', 0.015);
+                }
+            }, 2200);
+        }
+        function stopAmbient() {
+            if (ambientInterval) { clearInterval(ambientInterval); ambientInterval = null; }
+        }
+
+        // ──────────────────────────── STATE ────────────────────────────
+        const STATE = { LOBBY:'lobby', PLAYING:'playing', CAMERAS:'cameras', JUMPSCARE:'jumpscare', WIN:'win', PAUSED:'paused', GAMEOVER:'gameover' };
+        let gameState = STATE.LOBBY;
+        let currentNight = 1;
+        let gameTime = 0;
+        let power = 100;
+        const MAX_POWER = 100;
+        let leftDoorClosed = false, rightDoorClosed = false;
+        let leftLightOn = false, rightLightOn = false;
+        let ventFlapClosed = false, frontLightOn = false; // frontLightOn теперь свет в вентиляции
+        let viewDirection = 'center';
+        let cameraOpen = false;
+        let currentCamera = 0;
+        let jumpscareTimer = 0, jumpscareTarget = null, shakeAmount = 0;
+        let lastTickTime = 0, tickAccumulator = 0;
+        const TICK_INTERVAL = 100;
+        let powerDrainTimer = 0;
+        let staticNoiseLevel = 0;
+        let flickerTimer = 0, flickerActive = false;
+        // анимация монстров
+        let monsterWiggle = 0;
+
+        // ──────────────────────────── ANTAGONISTS ─────────────────────
+        const CAM_NAMES = [
+            'Левый коридор','Правый коридор','Главный зал',
+            'Склад','Мастерская','Комната Теслы','Вентиляция','Вход'
+        ];
+        const TOTAL_CAMS = 8;
+
+        class Antagonist {
+            constructor(name, color, startCam, special='') {
+                this.name = name; this.color = color; this.special = special;
+                this.position = startCam;
+                this.targetDoor = null;
+                this.moveCooldown = 0;
+                this.aggression = 1;
+                this.atDoor = null;
+                this.atVent = false;
+                this.ventProgress = 0;
+                this.ventMax = 100;
+            }
+            reset(startCam) {
+                this.position = startCam;
+                this.targetDoor = null;
+                this.moveCooldown = 0;
+                this.atDoor = null;
+                this.atVent = false;
+                this.ventProgress = 0;
+            }
+        }
+
+        let einstein, tesla, ali, planck, bohr, mansur, oppenheimer;
+        const antagonists = [];
+
+        function createAntagonists() {
+            einstein    = new Antagonist('Альберт Эйнштейн','#e8d5b7',7);
+            tesla       = new Antagonist('Никола Тесла','#b8c5d6',5);
+            ali         = new Antagonist('Турпал Али','#c4a882',6);
+            planck      = new Antagonist('Макс Планк','#a9cce3',3);
+            bohr        = new Antagonist('Нильс Бор','#d5b8a5',4);
+            mansur      = new Antagonist('Мансур','#8b0000',2, 'ultimate');
+            oppenheimer = new Antagonist('Роберт Оппенгеймер','#d4a574',1, 'nuclear');
+            antagonists.length = 0;
+            antagonists.push(einstein, tesla, ali, planck, bohr, mansur, oppenheimer);
+        }
+
+        // ──────────────────────────── НОЧИ (ОБЛЕГЧЕНЫ) ──────────────
+        function getNightConfig(night) {
+            const base = {
+                1: { aggression:0.8, moveSpeed:22, ventAggression:0.3, powerDrainRate:0.5, flickerChance:0,   teslaDrain:false, nightLength:420 },
+                2: { aggression:1.1, moveSpeed:16, ventAggression:0.6, powerDrainRate:0.7, flickerChance:0.01, teslaDrain:false, nightLength:440 },
+                3: { aggression:1.5, moveSpeed:12, ventAggression:1.0, powerDrainRate:1.0, flickerChance:0.03, teslaDrain:true,  nightLength:460 },
+                4: { aggression:2.0, moveSpeed:8,  ventAggression:1.5, powerDrainRate:1.3, flickerChance:0.06, teslaDrain:true,  nightLength:480 },
+                5: { aggression:2.5, moveSpeed:6,  ventAggression:2.0, powerDrainRate:1.6, flickerChance:0.10, teslaDrain:true,  nightLength:500 },
+            };
+            return base[night] || base[1];
+        }
+        let nightConfig;
+
+        // ──────────────────────────── INPUT ────────────────────────────
+        const keys = {};
+        let mouseX=0, mouseY=0;
+        canvas.addEventListener('mousemove', e => {
+            const r = canvas.getBoundingClientRect();
+            mouseX = e.clientX - r.left; mouseY = e.clientY - r.top;
+        });
+        canvas.addEventListener('click', e => {
+            if (gameState === STATE.LOBBY) { initAudio(); startNight(); return; }
+            if (gameState === STATE.GAMEOVER || gameState === STATE.WIN) return;
+            if (gameState === STATE.JUMPSCARE) return;
+            if (gameState === STATE.PAUSED) { gameState = STATE.PLAYING; lastTickTime = performance.now(); return; }
+            initAudio();
+            const r = canvas.getBoundingClientRect();
+            handleClick(e.clientX - r.left, e.clientY - r.top);
+        });
+        document.addEventListener('keydown', e => {
+            keys[e.key.toLowerCase()] = true; keys[e.code] = true;
+            if (e.key === 'Escape') {
+                if (gameState === STATE.PLAYING || gameState === STATE.CAMERAS) { gameState = STATE.PAUSED; return; }
+                if (gameState === STATE.PAUSED) { gameState = cameraOpen ? STATE.CAMERAS : STATE.PLAYING; lastTickTime = performance.now(); return; }
+            }
+            if (gameState === STATE.LOBBY && (e.key==='Enter'||e.key===' ')) { startNight(); return; }
+            if (gameState === STATE.GAMEOVER && (e.key==='Enter'||e.key===' ')) { restartNight(); return; }
+            if (gameState === STATE.WIN && currentNight<5 && (e.key==='Enter'||e.key===' ')) { currentNight++; startNight(); return; }
+            if (gameState === STATE.JUMPSCARE || gameState === STATE.PAUSED) return;
+            initAudio();
+            if (!cameraOpen) {
+                if (e.key.toLowerCase()==='a'||e.key==='ArrowLeft') { viewDirection='left'; leftLightOn=true; }
+                if (e.key.toLowerCase()==='d'||e.key==='ArrowRight') { viewDirection='right'; rightLightOn=true; }
+                if (e.key.toLowerCase()==='w'||e.key==='ArrowUp') { cameraOpen=true; gameState=STATE.CAMERAS; viewDirection='center'; leftLightOn=false; rightLightOn=false; frontLightOn=false; }
+                if (e.key===' '||e.code==='Space') {
+                    e.preventDefault();
+                    if (viewDirection==='left') { leftDoorClosed=!leftDoorClosed; if(leftDoorClosed) playDoorSound(); }
+                    else if (viewDirection==='right') { rightDoorClosed=!rightDoorClosed; if(rightDoorClosed) playDoorSound(); }
+                    else { ventFlapClosed=!ventFlapClosed; if(ventFlapClosed) playDoorSound(); }
+                }
+                if (e.key.toLowerCase()==='q' && viewDirection==='center') {
+                    frontLightOn = !frontLightOn;
+                    if (frontLightOn) playVentLightSound();
+                }
+                if (e.key.toLowerCase()==='e') {
+                    if (viewDirection==='left') leftDoorClosed=!leftDoorClosed;
+                    else if (viewDirection==='right') rightDoorClosed=!rightDoorClosed;
+                    else ventFlapClosed=!ventFlapClosed;
+                    playDoorSound();
+                }
+            } else {
+                if (e.key.toLowerCase()==='s'||e.key==='ArrowDown') { cameraOpen=false; gameState=STATE.PLAYING; viewDirection='center'; }
+                if (e.key==='ArrowLeft'||e.key.toLowerCase()==='a') currentCamera = (currentCamera-1+TOTAL_CAMS)%TOTAL_CAMS;
+                if (e.key==='ArrowRight'||e.key.toLowerCase()==='d') currentCamera = (currentCamera+1)%TOTAL_CAMS;
+            }
+        });
+        document.addEventListener('keyup', e => {
+            keys[e.key.toLowerCase()] = false; keys[e.code] = false;
+            if (e.key.toLowerCase()==='a'||e.key==='ArrowLeft') {
+                if (viewDirection==='left' && !cameraOpen) leftLightOn=false;
+                if (!keys['a'] && !keys['arrowleft'] && viewDirection==='left') { viewDirection='center'; leftLightOn=false; }
+            }
+            if (e.key.toLowerCase()==='d'||e.key==='ArrowRight') {
+                if (viewDirection==='right' && !cameraOpen) rightLightOn=false;
+                if (!keys['d'] && !keys['arrowright'] && viewDirection==='right') { viewDirection='center'; rightLightOn=false; }
+            }
+        });
+
+        function handleClick(mx, my) {
+            if (cameraOpen) {
+                if (mx>W/2+150 && my>H/2-30 && my<H/2+30) currentCamera = (currentCamera+1)%TOTAL_CAMS;
+                if (mx<W/2-150 && my>H/2-30 && my<H/2+30) currentCamera = (currentCamera-1+TOTAL_CAMS)%TOTAL_CAMS;
+                if (mx>W-80 && mx<W-10 && my>10 && my<45) { cameraOpen=false; gameState=STATE.PLAYING; viewDirection='center'; }
+                return;
+            }
+            if (mx>30 && mx<130 && my>H-100 && my<H-40) { viewDirection='left'; leftDoorClosed=!leftDoorClosed; if(leftDoorClosed) playDoorSound(); return; }
+            if (mx>W-130 && mx<W-30 && my>H-100 && my<H-40) { viewDirection='right'; rightDoorClosed=!rightDoorClosed; if(rightDoorClosed) playDoorSound(); return; }
+            if (mx>30 && mx<100 && my>H-155 && my<H-105) { viewDirection='left'; leftLightOn=!leftLightOn; if(leftLightOn) playLightSound(); return; }
+            if (mx>W-100 && mx<W-30 && my>H-155 && my<H-105) { viewDirection='right'; rightLightOn=!rightLightOn; if(rightLightOn) playLightSound(); return; }
+            if (mx>W/2-50 && mx<W/2+50 && my>H-110 && my<H-50) { viewDirection='center'; ventFlapClosed=!ventFlapClosed; if(ventFlapClosed) playDoorSound(); return; }
+            if (mx>W/2-35 && mx<W/2+35 && my>H-170 && my<H-120) { viewDirection='center'; frontLightOn=!frontLightOn; if(frontLightOn) playVentLightSound(); return; }
+            if (mx>W/2-55 && mx<W/2+55 && my>H-55 && my<H-5) { cameraOpen=true; gameState=STATE.CAMERAS; viewDirection='center'; leftLightOn=false; rightLightOn=false; frontLightOn=false; }
+        }
+
+        // ──────────────────────────── УЛУЧШЕННАЯ ГРАФИКА ОФИСА ────────
+        function drawOfficeBackground() {
+            // Пол
+            const floorGrad = ctx.createLinearGradient(0,H*0.55,0,H);
+            floorGrad.addColorStop(0,'#2a2018'); floorGrad.addColorStop(1,'#0d0a05');
+            ctx.fillStyle = floorGrad; ctx.fillRect(0,H*0.55,W,H*0.45);
+            ctx.strokeStyle='#1a1008'; ctx.lineWidth=1;
+            for(let i=0;i<14;i++){ let y=H*0.56+i*16; ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke(); }
+            // Стены
+            const wallGrad = ctx.createLinearGradient(0,0,0,H*0.55);
+            wallGrad.addColorStop(0,'#141414'); wallGrad.addColorStop(0.6,'#1e1e1e'); wallGrad.addColorStop(1,'#2a2520');
+            ctx.fillStyle=wallGrad; ctx.fillRect(0,0,W,H*0.55);
+            // Текстура стен
+            ctx.fillStyle='rgba(0,0,0,0.2)';
+            for(let i=0;i<50;i++){ let rx=(i*173+30)%W, ry=(i*89+10)%(H*0.5); ctx.fillRect(rx,ry,2+(i%3),1); }
+            // Потолок
+            ctx.fillStyle='#0a0a0a'; ctx.fillRect(0,0,W,22);
+            ctx.fillStyle='#111'; ctx.fillRect(0,22,W,6);
+            // Боковые стены
+            ctx.fillStyle='#1a1815'; ctx.fillRect(0,0,15,H); ctx.fillStyle='#252220'; ctx.fillRect(15,0,3,H);
+            ctx.fillStyle='#1a1815'; ctx.fillRect(W-15,0,15,H); ctx.fillStyle='#252220'; ctx.fillRect(W-18,0,3,H);
+            // Стол
+            const deskGrad = ctx.createLinearGradient(0,H*0.62,0,H*0.75);
+            deskGrad.addColorStop(0,'#4a3020'); deskGrad.addColorStop(1,'#2a1808');
+            ctx.fillStyle=deskGrad; ctx.fillRect(W*0.15,H*0.62,W*0.7,H*0.13);
+            ctx.fillStyle='#3a2515'; ctx.fillRect(W*0.15,H*0.62,W*0.7,5);
+            ctx.fillStyle='#1a0a00'; ctx.fillRect(W*0.17,H*0.74,14,H*0.2); ctx.fillRect(W*0.8,H*0.74,14,H*0.2);
+            
+            // Мебель: полки слева
+            ctx.fillStyle='#3a2a1a'; ctx.fillRect(20, H*0.3, 40, H*0.15);
+            ctx.fillStyle='#4a3a2a'; ctx.fillRect(22, H*0.32, 36, 4);
+            ctx.fillStyle='#4a3a2a'; ctx.fillRect(22, H*0.38, 36, 4);
+            // Книги на полке
+            ctx.fillStyle='#6a4a2a'; ctx.fillRect(25, H*0.31, 8, 20);
+            ctx.fillStyle='#5a3a1a'; ctx.fillRect(35, H*0.31, 10, 18);
+            ctx.fillStyle='#4a2a0a'; ctx.fillRect(47, H*0.31, 6, 22);
+            // Картина на стене
+            ctx.fillStyle='#2a1a0a'; ctx.fillRect(W*0.7, H*0.18, 50, 40);
+            ctx.fillStyle='#3a2a1a'; ctx.fillRect(W*0.7+5, H*0.18+5, 40, 30);
+            ctx.fillStyle='#5a4a3a'; ctx.beginPath(); ctx.arc(W*0.7+25, H*0.18+20, 12, 0, Math.PI*2); ctx.fill();
+            // Коробка на полу справа
+            ctx.fillStyle='#4a3a2a'; ctx.fillRect(W-100, H*0.68, 60, 40);
+            ctx.fillStyle='#5a4a3a'; ctx.fillRect(W-95, H*0.7, 50, 25);
+            ctx.fillStyle='#3a2a1a'; ctx.fillRect(W-90, H*0.72, 15, 10);
+            // Монитор на столе (слева от центра)
+            ctx.fillStyle='#1a1a1a'; ctx.fillRect(W*0.4, H*0.57, 60, 45);
+            ctx.fillStyle='#222'; ctx.fillRect(W*0.4+5, H*0.58, 50, 35);
+            ctx.fillStyle='#0a2a0a'; ctx.fillRect(W*0.4+10, H*0.6, 40, 25);
+        }
+
+        function drawLeftDoor() {
+            const dx=40, dy=H*0.12, dw=130, dh=H*0.42;
+            ctx.fillStyle='#2a2018'; ctx.fillRect(dx-14,dy-10,dw+28,dh+20);
+            ctx.fillStyle='#1a1008'; ctx.fillRect(dx-8,dy-4,dw+16,dh+8);
+            if(leftDoorClosed){
+                ctx.fillStyle='#3a2a18'; ctx.fillRect(dx,dy,dw,dh);
+                ctx.fillStyle='#4a3a28'; ctx.fillRect(dx+5,dy+5,dw-10,dh-10);
+                ctx.fillStyle='#5a4a30'; ctx.fillRect(dx+15,dy+30,dw-30,dh-60);
+                ctx.fillStyle='#6a5a40'; ctx.fillRect(dx+20,dy+35,dw-40,6);
+                ctx.fillStyle='#888';
+                for(let ry=dy+60; ry<dy+dh-40; ry+=22){ ctx.beginPath(); ctx.arc(dx+dw/2,ry,4,0,Math.PI*2); ctx.fill(); }
+            }else{
+                ctx.fillStyle='#020202'; ctx.fillRect(dx,dy,dw,dh);
+                ctx.fillStyle='#050505'; ctx.fillRect(dx+10,dy+10,dw-20,dh-20);
+                ctx.fillStyle='#000'; ctx.fillRect(dx+25,dy+25,dw-50,dh-50);
+            }
+            ctx.fillStyle='#aaa'; ctx.font='bold 12px "Courier New"'; ctx.fillText('ЛЕВАЯ',dx+25,dy-16);
+            if(leftLightOn && !leftDoorClosed){
+                const g=ctx.createRadialGradient(dx+dw/2,dy+dh/2,5,dx+dw/2,dy+dh/2,200);
+                g.addColorStop(0,'rgba(255,240,180,0.8)'); g.addColorStop(0.5,'rgba(255,180,80,0.25)'); g.addColorStop(1,'rgba(0,0,0,0)');
+                ctx.fillStyle=g; ctx.fillRect(dx-50,dy-30,dw+100,dh+100);
+            }
+        }
+
+        function drawRightDoor() {
+            const dx=W-170, dy=H*0.12, dw=130, dh=H*0.42;
+            ctx.fillStyle='#2a2018'; ctx.fillRect(dx-14,dy-10,dw+28,dh+20);
+            ctx.fillStyle='#1a1008'; ctx.fillRect(dx-8,dy-4,dw+16,dh+8);
+            if(rightDoorClosed){
+                ctx.fillStyle='#3a2a18'; ctx.fillRect(dx,dy,dw,dh);
+                ctx.fillStyle='#4a3a28'; ctx.fillRect(dx+5,dy+5,dw-10,dh-10);
+                ctx.fillStyle='#5a4a30'; ctx.fillRect(dx+15,dy+30,dw-30,dh-60);
+                ctx.fillStyle='#6a5a40'; ctx.fillRect(dx+20,dy+35,dw-40,6);
+                ctx.fillStyle='#888';
+                for(let ry=dy+60; ry<dy+dh-40; ry+=22){ ctx.beginPath(); ctx.arc(dx+dw/2,ry,4,0,Math.PI*2); ctx.fill(); }
+            }else{
+                ctx.fillStyle='#020202'; ctx.fillRect(dx,dy,dw,dh);
+                ctx.fillStyle='#050505'; ctx.fillRect(dx+10,dy+10,dw-20,dh-20);
+                ctx.fillStyle='#000'; ctx.fillRect(dx+25,dy+25,dw-50,dh-50);
+            }
+            ctx.fillStyle='#aaa'; ctx.font='bold 12px "Courier New"'; ctx.fillText('ПРАВАЯ',dx+15,dy-16);
+            if(rightLightOn && !rightDoorClosed){
+                const g=ctx.createRadialGradient(dx+dw/2,dy+dh/2,5,dx+dw/2,dy+dh/2,200);
+                g.addColorStop(0,'rgba(255,240,180,0.8)'); g.addColorStop(0.5,'rgba(255,180,80,0.25)'); g.addColorStop(1,'rgba(0,0,0,0)');
+                ctx.fillStyle=g; ctx.fillRect(dx-50,dy-30,dw+100,dh+100);
+            }
+        }
+
+        function drawVent() {
+            const vx=W/2, vy=H*0.28, vw=80, vh=55;
+            ctx.fillStyle='#222'; ctx.fillRect(vx-vw/2-6,vy-vh/2-6,vw+12,vh+12);
+            ctx.fillStyle='#111'; ctx.fillRect(vx-vw/2,vy-vh/2,vw,vh);
+            if(ventFlapClosed){
+                ctx.fillStyle='#2a2a2a'; ctx.fillRect(vx-vw/2+2,vy-vh/2+2,vw-4,vh-4);
+                for(let sy=vy-vh/2+8; sy<vy+vh/2-4; sy+=9){ ctx.fillStyle='#3a3a3a'; ctx.fillRect(vx-vw/2+6,sy,vw-12,4); }
+            }else{
+                ctx.fillStyle='#010101'; ctx.fillRect(vx-vw/2+3,vy-vh/2+3,vw-6,vh-6);
+                ctx.fillStyle='#000'; ctx.fillRect(vx-vw/2+12,vy-vh/2+12,vw-24,vh-24);
+            }
+            ctx.fillStyle='#777'; ctx.font='10px "Courier New"'; ctx.textAlign='center'; ctx.fillText('ВЕНТИЛЯЦИЯ',vx,vy-vh/2-14); ctx.textAlign='start';
+            // Индикатор заслонки
+            ctx.fillStyle = ventFlapClosed ? '#4f4' : '#f44';
+            ctx.beginPath(); ctx.arc(vx+vw/2+12,vy-vh/2+7,5,0,Math.PI*2); ctx.fill();
+            ctx.fillStyle='rgba(255,255,255,0.3)'; ctx.beginPath(); ctx.arc(vx+vw/2+11,vy-vh/2+5,2,0,Math.PI*2); ctx.fill();
+            // Свет в вентиляции (если включена вспышка)
+            if (frontLightOn && !ventFlapClosed) {
+                const ventGlow = ctx.createRadialGradient(vx, vy, 10, vx, vy, 160);
+                ventGlow.addColorStop(0, 'rgba(255,240,180,0.9)');
+                ventGlow.addColorStop(0.6, 'rgba(255,200,100,0.3)');
+                ventGlow.addColorStop(1, 'rgba(0,0,0,0)');
+                ctx.fillStyle = ventGlow;
+                ctx.fillRect(vx-100, vy-80, 200, 160);
+            }
+        }
+
+        function drawDeskTablet() {
+            const tx=W/2-45, ty=H*0.635;
+            ctx.fillStyle='#1a1a1a'; ctx.fillRect(tx,ty,90,55);
+            ctx.fillStyle='#111'; ctx.fillRect(tx+3,ty+3,84,49);
+            ctx.fillStyle='#070f17'; ctx.fillRect(tx+8,ty+8,74,32);
+            ctx.fillStyle='#0a1525'; ctx.fillRect(tx+10,ty+10,70,28);
+            ctx.fillStyle='#3a8'; ctx.font='9px "Courier New"'; ctx.textAlign='center'; ctx.fillText('КАМЕРЫ',tx+45,ty+28); ctx.textAlign='start';
+            ctx.fillStyle='#0f0'; ctx.beginPath(); ctx.arc(tx+45,ty+48,4,0,Math.PI*2); ctx.fill();
+        }
+
+        // Улучшенные монстры в дверях (более детальные и страшные)
+        function drawAntagonistAtDoor(side, color) {
+            const dx=side==='left'?40:W-170, dy=H*0.12, dw=130, dh=H*0.42;
+            const cx=dx+dw/2, cy=dy+dh/2;
+            const wiggle = Math.sin(monsterWiggle * 0.1) * 2;
+            
+            // Тень за фигурой
+            ctx.fillStyle='rgba(0,0,0,0.5)';
+            ctx.beginPath(); ctx.ellipse(cx+3, cy+dh*0.25+3, dw*0.23, dh*0.32, 0, 0, Math.PI*2); ctx.fill();
+            
+            // Тело (рваная одежда)
+            ctx.fillStyle='#0a0a0a';
+            ctx.beginPath(); ctx.ellipse(cx, cy+dh*0.25, dw*0.22, dh*0.3, 0, 0, Math.PI*2); ctx.fill();
+            // Лохмотья
+            ctx.fillStyle='#1a1a1a';
+            ctx.beginPath(); ctx.moveTo(cx-dw*0.18, cy+dh*0.35); ctx.lineTo(cx-dw*0.15, cy+dh*0.5); ctx.lineTo(cx-dw*0.08, cy+dh*0.4); ctx.fill();
+            ctx.beginPath(); ctx.moveTo(cx+dw*0.18, cy+dh*0.35); ctx.lineTo(cx+dw*0.15, cy+dh*0.5); ctx.lineTo(cx+dw*0.08, cy+dh*0.4); ctx.fill();
+            
+            // Голова с деформацией
+            ctx.fillStyle=color;
+            ctx.beginPath(); ctx.arc(cx+wiggle, cy-dh*0.15, dw*0.16, 0, Math.PI*2); ctx.fill();
+            // Черепные швы
+            ctx.strokeStyle='#8a7a6a'; ctx.lineWidth=1;
+            ctx.beginPath(); ctx.arc(cx+wiggle, cy-dh*0.15, dw*0.16, 0, Math.PI); ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(cx+wiggle-dw*0.12, cy-dh*0.2); ctx.lineTo(cx+wiggle+dw*0.12, cy-dh*0.2); ctx.stroke();
+            
+            // Глаза (большие, налитые кровью)
+            ctx.fillStyle='#ff0000';
+            ctx.beginPath(); ctx.arc(cx-dw*0.06, cy-dh*0.17, 7, 0, Math.PI*2); ctx.fill();
+            ctx.beginPath(); ctx.arc(cx+dw*0.06, cy-dh*0.17, 7, 0, Math.PI*2); ctx.fill();
+            // Зрачки (кошачьи)
+            ctx.fillStyle='#000';
+            ctx.beginPath(); ctx.ellipse(cx-dw*0.06, cy-dh*0.17, 2, 4, 0, 0, Math.PI*2); ctx.fill();
+            ctx.beginPath(); ctx.ellipse(cx+dw*0.06, cy-dh*0.17, 2, 4, 0, 0, Math.PI*2); ctx.fill();
+            // Свечение глаз
+            ctx.fillStyle='rgba(255,0,0,0.6)';
+            ctx.beginPath(); ctx.arc(cx-dw*0.06, cy-dh*0.17, 11, 0, Math.PI*2); ctx.fill();
+            ctx.beginPath(); ctx.arc(cx+dw*0.06, cy-dh*0.17, 11, 0, Math.PI*2); ctx.fill();
+            // Кровь из глаз
+            ctx.fillStyle='#600';
+            ctx.beginPath(); ctx.moveTo(cx-dw*0.1, cy-dh*0.22); ctx.lineTo(cx-dw*0.08, cy-dh*0.12); ctx.lineTo(cx-dw*0.04, cy-dh*0.2); ctx.fill();
+            
+            // Рот (разорванный)
+            ctx.fillStyle='#000';
+            ctx.beginPath(); ctx.ellipse(cx, cy+dh*0.08, dw*0.09, dh*0.06, 0, 0, Math.PI*2); ctx.fill();
+            ctx.fillStyle='#400';
+            ctx.beginPath(); ctx.ellipse(cx, cy+dh*0.08, dw*0.07, dh*0.04, 0, 0, Math.PI*2); ctx.fill();
+            // Зубы
+            ctx.fillStyle='#fff';
+            for (let i=-2; i<=2; i+=2) {
+                ctx.fillRect(cx+i*2-1, cy+dh*0.06, 2, 3);
+                ctx.fillRect(cx+i*2-1, cy+dh*0.1, 2, 3);
+            }
+        }
+
+        function drawAntagonistAtVent(color) {
+            const vx=W/2, vy=H*0.28;
+            const wiggle = Math.sin(monsterWiggle * 0.15) * 1.5;
+            ctx.fillStyle=color;
+            ctx.beginPath(); ctx.arc(vx+wiggle, vy+8, 24, 0, Math.PI*2); ctx.fill();
+            // Глаза
+            ctx.fillStyle='#ff0000';
+            ctx.beginPath(); ctx.arc(vx-8, vy+4, 6, 0, Math.PI*2); ctx.fill();
+            ctx.beginPath(); ctx.arc(vx+8, vy+4, 6, 0, Math.PI*2); ctx.fill();
+            ctx.fillStyle='#000';
+            ctx.beginPath(); ctx.arc(vx-8, vy+4, 2.5, 0, Math.PI*2); ctx.fill();
+            ctx.beginPath(); ctx.arc(vx+8, vy+4, 2.5, 0, Math.PI*2); ctx.fill();
+            ctx.fillStyle='rgba(255,0,0,0.6)';
+            ctx.beginPath(); ctx.arc(vx-8, vy+4, 10, 0, Math.PI*2); ctx.fill();
+            ctx.beginPath(); ctx.arc(vx+8, vy+4, 10, 0, Math.PI*2); ctx.fill();
+            // Рот
+            ctx.fillStyle='#000';
+            ctx.beginPath(); ctx.ellipse(vx, vy+18, 10, 6, 0, 0, Math.PI*2); ctx.fill();
+            ctx.fillStyle='#600';
+            ctx.beginPath(); ctx.ellipse(vx, vy+18, 7, 4, 0, 0, Math.PI*2); ctx.fill();
+        }
+
+        function drawOfficeButtons() {
+            let lbx=30, lby=H-100;
+            ctx.fillStyle = leftDoorClosed?'#8b0000':'#2a2a2a'; ctx.fillRect(lbx,lby,100,50);
+            ctx.fillStyle='#fff'; ctx.font='bold 11px "Courier New"'; ctx.textAlign='center';
+            ctx.fillText(leftDoorClosed?'ОТКРЫТЬ':'ЗАКРЫТЬ',lbx+50,lby+20); ctx.fillText('ЛЕВ. ДВЕРЬ',lbx+50,lby+38); ctx.textAlign='start';
+            ctx.strokeStyle='#555'; ctx.strokeRect(lbx,lby,100,50);
+            
+            ctx.fillStyle = leftLightOn?'#ffaa00':'#1a1a1a'; ctx.fillRect(30,H-160,70,40);
+            ctx.fillStyle='#fff'; ctx.font='10px "Courier New"'; ctx.textAlign='center'; ctx.fillText('СВЕТ',65,H-138); ctx.textAlign='start';
+            ctx.strokeStyle='#555'; ctx.strokeRect(30,H-160,70,40);
+            
+            let rbx=W-130, rby=H-100;
+            ctx.fillStyle = rightDoorClosed?'#8b0000':'#2a2a2a'; ctx.fillRect(rbx,rby,100,50);
+            ctx.fillStyle='#fff'; ctx.font='bold 11px "Courier New"'; ctx.textAlign='center';
+            ctx.fillText(rightDoorClosed?'ОТКРЫТЬ':'ЗАКРЫТЬ',rbx+50,rby+20); ctx.fillText('ПРАВ. ДВЕРЬ',rbx+50,rby+38); ctx.textAlign='start';
+            ctx.strokeStyle='#555'; ctx.strokeRect(rbx,rby,100,50);
+            
+            ctx.fillStyle = rightLightOn?'#ffaa00':'#1a1a1a'; ctx.fillRect(W-100,H-160,70,40);
+            ctx.fillStyle='#fff'; ctx.font='10px "Courier New"'; ctx.textAlign='center'; ctx.fillText('СВЕТ',W-65,H-138); ctx.textAlign='start';
+            ctx.strokeStyle='#555'; ctx.strokeRect(W-100,H-160,70,40);
+            
+            let vbx=W/2-45, vby=H-105;
+            ctx.fillStyle = ventFlapClosed?'#8b0000':'#2a2a2a'; ctx.fillRect(vbx,vby,90,40);
+            ctx.fillStyle='#fff'; ctx.font='10px "Courier New"'; ctx.textAlign='center';
+            ctx.fillText(ventFlapClosed?'ОТКРЫТЬ':'ЗАКРЫТЬ',vbx+45,vby+16); ctx.fillText('ЗАСЛОНКА',vbx+45,vby+33); ctx.textAlign='start';
+            ctx.strokeStyle='#555'; ctx.strokeRect(vbx,vby,90,40);
+            
+            ctx.fillStyle = frontLightOn?'#ffaa00':'#1a1a1a'; ctx.fillRect(W/2-30,H-170,60,35);
+            ctx.fillStyle='#fff'; ctx.font='9px "Courier New"'; ctx.textAlign='center'; ctx.fillText('СВЕТ ЛЮКА',W/2,H-148); ctx.textAlign='start';
+            ctx.strokeStyle='#555'; ctx.strokeRect(W/2-30,H-170,60,35);
+        }
+
+        function drawHUD() {
+            let hour = Math.floor(gameTime/60); let dh = hour===0?12:hour;
+            ctx.fillStyle='#ddd'; ctx.font='bold 22px "Courier New"'; ctx.fillText(`${dh}:00 AM`,20,40);
+            ctx.fillStyle='#bbb'; ctx.font='bold 14px "Courier New"'; ctx.fillText(`Ночь ${currentNight}`,20,64);
+            let pbx=W-180, pby=18, pbw=155, pbh=28;
+            ctx.fillStyle='#111'; ctx.fillRect(pbx,pby,pbw,pbh);
+            let pc = power>30?'#0f0':(power>15?'#ff0':'#f00');
+            ctx.fillStyle=pc; ctx.fillRect(pbx+2,pby+2,(power/MAX_POWER)*(pbw-4),pbh-4);
+            ctx.fillStyle='#fff'; ctx.font='bold 13px "Courier New"'; ctx.textAlign='center';
+            ctx.fillText(`ЭНЕРГИЯ: ${Math.round(power)}%`,pbx+pbw/2,pby+19); ctx.textAlign='start';
+            ctx.strokeStyle='#555'; ctx.strokeRect(pbx,pby,pbw,pbh);
+            if(power<=0){ ctx.fillStyle='rgba(255,0,0,0.8)'; ctx.font='bold 24px "Courier New"'; ctx.textAlign='center'; ctx.fillText('⚠ НЕТ ЭНЕРГИИ ⚠',W/2,H/2-30); ctx.textAlign='start'; }
+        }
+
+        function drawCameraTablet() {
+            ctx.fillStyle='rgba(0,0,0,0.85)'; ctx.fillRect(0,0,W,H);
+            const tx=W*0.07, ty=H*0.05, tw=W*0.86, th=H*0.9;
+            ctx.fillStyle='#121212'; ctx.fillRect(tx,ty,tw,th);
+            ctx.fillStyle='#1a1a1a'; ctx.fillRect(tx+8,ty+8,tw-16,th-16);
+            ctx.strokeStyle='#555'; ctx.lineWidth=3; ctx.strokeRect(tx,ty,tw,th);
+            ctx.fillStyle='#ffcc00'; ctx.font='bold 16px "Courier New"'; ctx.textAlign='center'; ctx.fillText('ПЛАНШЕТ НАБЛЮДЕНИЯ',tx+tw/2,ty+32);
+            const cfx=tx+25, cfy=ty+55, cfw=tw-50, cfh=th*0.5;
+            ctx.fillStyle='#000'; ctx.fillRect(cfx,cfy,cfw,cfh); ctx.strokeStyle='#333'; ctx.strokeRect(cfx,cfy,cfw,cfh);
+            if(staticNoiseLevel>0.05){
+                for(let i=0;i<300*staticNoiseLevel;i++){
+                    let nx=cfx+Math.random()*cfw, ny=cfy+Math.random()*cfh;
+                    ctx.fillStyle=`rgba(255,255,255,${Math.random()*0.6*staticNoiseLevel})`;
+                    ctx.fillRect(nx,ny,Math.random()*6+1,Math.random()*5+1);
+                }
+            }
+            // Фон комнаты на камере
+            ctx.fillStyle='#0a1a0a'; ctx.fillRect(cfx+8,cfy+8,cfw-16,cfh-16);
+            let roomCX=cfx+cfw/2, roomCY=cfy+cfh/2;
+            // Генерация интерьера в зависимости от камеры
+            if (currentCamera === 0) { // Левый коридор
+                ctx.fillStyle='#1a2a1a'; ctx.fillRect(cfx+15,cfy+15,cfw-30,cfh-30);
+                ctx.fillStyle='#2a3a2a'; ctx.fillRect(cfx+40,cfy+40,20,cfh-60);
+            } else if (currentCamera === 1) { // Правый коридор
+                ctx.fillStyle='#1a2a1a'; ctx.fillRect(cfx+15,cfy+15,cfw-30,cfh-30);
+                ctx.fillStyle='#2a3a2a'; ctx.fillRect(cfx+cfw-60,cfy+40,20,cfh-60);
+            } else if (currentCamera === 2) { // Главный зал
+                ctx.fillStyle='#1a2a1a'; ctx.fillRect(cfx+15,cfy+15,cfw-30,cfh-30);
+                ctx.fillStyle='#2a3a2a'; ctx.fillRect(cfx+40,cfy+40,cfw-80,cfh-80);
+            } else {
+                ctx.fillStyle='#1a2a1a'; ctx.fillRect(cfx+15,cfy+15,cfw-30,cfh-30);
+                ctx.fillStyle='#2a3a2a'; ctx.fillRect(cfx+60,cfy+60,20,20);
+                ctx.fillStyle='#2a3a2a'; ctx.fillRect(cfx+cfw-80,cfy+60,20,20);
+            }
+            
+            const antAtCam = antagonists.filter(a=>a.position===currentCamera);
+            antAtCam.forEach((ant,idx)=>{
+                let ax=cfx+60+idx*70, ay=roomCY;
+                ctx.fillStyle=ant.color; ctx.beginPath(); ctx.arc(ax,ay-12,14,0,Math.PI*2); ctx.fill();
+                ctx.fillStyle='#ff0000'; ctx.beginPath(); ctx.arc(ax-5,ay-16,4,0,Math.PI*2); ctx.fill(); ctx.beginPath(); ctx.arc(ax+5,ay-16,4,0,Math.PI*2); ctx.fill();
+                ctx.fillStyle='#000'; ctx.beginPath(); ctx.arc(ax-5,ay-16,1.5,0,Math.PI*2); ctx.fill(); ctx.beginPath(); ctx.arc(ax+5,ay-16,1.5,0,Math.PI*2); ctx.fill();
+                ctx.fillStyle=ant.color; ctx.fillRect(ax-12,ay+2,24,20);
+                ctx.fillStyle='#fff'; ctx.font='bold 9px "Courier New"'; ctx.textAlign='center'; ctx.fillText(ant.name.split(' ')[0],ax,ay+35); ctx.textAlign='start';
+            });
+            if(antAtCam.length===0 && staticNoiseLevel<0.3){
+                ctx.fillStyle='#4a6a4a'; ctx.font='bold 14px "Courier New"'; ctx.textAlign='center'; ctx.fillText('НИКОГО',roomCX,roomCY+5); ctx.textAlign='start';
+            }
+            ctx.fillStyle='#ffcc00'; ctx.font='bold 14px "Courier New"'; ctx.textAlign='center';
+            ctx.fillText(`Камера ${currentCamera+1}: ${CAM_NAMES[currentCamera]}`,tx+tw/2,cfy+cfh+28); ctx.textAlign='start';
+            ctx.fillStyle='#888'; ctx.font='bold 42px "Courier New"'; ctx.textAlign='center';
+            ctx.fillText('◄',cfx-10,cfy+cfh/2+14); ctx.fillText('►',cfx+cfw+10,cfy+cfh/2+14); ctx.textAlign='start';
+            const mapY=cfy+cfh+45, mapH=th-cfh-65;
+            ctx.fillStyle='#0a0a0a'; ctx.fillRect(tx+25,mapY,tw-50,mapH); ctx.strokeStyle='#444'; ctx.strokeRect(tx+25,mapY,tw-50,mapH);
+            ctx.fillStyle='#ccc'; ctx.font='bold 11px "Courier New"'; ctx.textAlign='center'; ctx.fillText('КАРТА',tx+tw/2,mapY+15); ctx.textAlign='start';
+            let camDotSpacing = (tw-80)/(TOTAL_CAMS-1);
+            for(let i=0;i<TOTAL_CAMS;i++){
+                let dx=tx+45+i*camDotSpacing, dy=mapY+30+(i%3)*18;
+                ctx.fillStyle=i===currentCamera?'#ff0':'#555'; ctx.beginPath(); ctx.arc(dx,dy,7,0,Math.PI*2); ctx.fill();
+                ctx.fillStyle='#000'; ctx.font='bold 9px "Courier New"'; ctx.textAlign='center'; ctx.fillText(i+1,dx,dy+4); ctx.textAlign='start';
+                antagonists.forEach(ant=>{ if(ant.position===i){ ctx.fillStyle=ant.color; ctx.beginPath(); ctx.arc(dx,dy-9,5,0,Math.PI*2); ctx.fill(); } });
+            }
+            ctx.fillStyle='#c0392b'; ctx.fillRect(tx+tw-80,ty+8,65,32);
+            ctx.fillStyle='#fff'; ctx.font='bold 12px "Courier New"'; ctx.textAlign='center'; ctx.fillText('ЗАКРЫТЬ',tx+tw-47,ty+30); ctx.textAlign='start';
+            ctx.strokeStyle='#e74c3c'; ctx.strokeRect(tx+tw-80,ty+8,65,32);
+        }
+
+        function drawJumpscareFace(ant) {
+            let fcx=W/2+(Math.random()-0.5)*shakeAmount*1.8, fcy=H/2+(Math.random()-0.5)*shakeAmount*1.8, fr=Math.min(W,H)*0.55;
+            ctx.fillStyle='rgba(0,0,0,0.98)'; ctx.fillRect(0,0,W,H);
+            ctx.fillStyle=ant.color; ctx.beginPath(); ctx.arc(fcx,fcy,fr,0,Math.PI*2); ctx.fill();
+            let eyeY=fcy-fr*0.15;
+            ctx.fillStyle='#000'; ctx.beginPath(); ctx.arc(fcx-fr*0.25,eyeY,fr*0.24,0,Math.PI*2); ctx.fill(); ctx.beginPath(); ctx.arc(fcx+fr*0.25,eyeY,fr*0.24,0,Math.PI*2); ctx.fill();
+            ctx.fillStyle='#ff0000'; ctx.beginPath(); ctx.arc(fcx-fr*0.25,eyeY,fr*0.15,0,Math.PI*2); ctx.fill(); ctx.beginPath(); ctx.arc(fcx+fr*0.25,eyeY,fr*0.15,0,Math.PI*2); ctx.fill();
+            ctx.fillStyle='#fff'; ctx.beginPath(); ctx.arc(fcx-fr*0.28,eyeY-fr*0.06,fr*0.05,0,Math.PI*2); ctx.fill(); ctx.beginPath(); ctx.arc(fcx+fr*0.22,eyeY-fr*0.06,fr*0.05,0,Math.PI*2); ctx.fill();
+            let glow=ctx.createRadialGradient(fcx,eyeY,fr*0.1,fcx,fcy,fr*1.5);
+            glow.addColorStop(0,'rgba(255,0,0,0.95)'); glow.addColorStop(1,'rgba(0,0,0,0)');
+            ctx.fillStyle=glow; ctx.fillRect(0,0,W,H);
+            ctx.fillStyle='#000'; ctx.beginPath(); ctx.ellipse(fcx,fcy+fr*0.4,fr*0.35,fr*0.45,0,0,Math.PI*2); ctx.fill();
+            ctx.fillStyle='#500'; ctx.beginPath(); ctx.ellipse(fcx,fcy+fr*0.4,fr*0.25,fr*0.35,0,0,Math.PI*2); ctx.fill();
+            ctx.strokeStyle='rgba(255,0,0,0.8)'; ctx.lineWidth=4;
+            for(let i=0;i<12;i++){ ctx.beginPath(); let lx=fcx+(Math.random()-0.5)*fr*2, ly=fcy+(Math.random()-0.5)*fr*2; ctx.moveTo(lx,ly); ctx.lineTo(lx+(Math.random()-0.5)*150,ly+(Math.random()-0.5)*150); ctx.stroke(); }
+        }
+
+        function drawPauseScreen() {
+            ctx.fillStyle='rgba(0,0,0,0.85)'; ctx.fillRect(0,0,W,H);
+            ctx.fillStyle='#fff'; ctx.font='bold 40px "Courier New"'; ctx.textAlign='center'; ctx.fillText('ПАУЗА',W/2,H/2-20);
+            ctx.font='bold 18px "Courier New"'; ctx.fillText('ESC или клик для продолжения',W/2,H/2+25); ctx.textAlign='start';
+        }
+
+        function drawLobby() {
+            ctx.fillStyle='#050505'; ctx.fillRect(0,0,W,H);
+            ctx.fillStyle='#ffcc00'; ctx.font='bold 38px "Courier New"'; ctx.textAlign='center';
+            ctx.fillText('5 НОЧЕЙ У АЛЬБЕРТА',W/2,H*0.2); ctx.fillText('ЭЙНШТЕЙНА',W/2,H*0.28);
+            ctx.fillStyle='#ddd'; ctx.font='bold 16px "Courier New"'; ctx.fillText('Horror Survival Enhanced',W/2,H*0.36);
+            ctx.fillStyle='#fff'; ctx.font='bold 14px "Courier New"'; ctx.fillText('Противники: Эйнштейн, Тесла, Али, Планк, Бор, Мансур, Оппенгеймер',W/2,H*0.43);
+            let ctrlY=H*0.53;
+            ctx.fillText('Управление:',W/2,ctrlY);
+            ctx.font='bold 13px "Courier New"';
+            ctx.fillText('A/← влево  D/→ вправо  W/↑ планшет  S/↓ закрыть',W/2,ctrlY+22);
+            ctx.fillText('Пробел/E закрыть дверь/заслонку  Q свет в люке  ESC пауза',W/2,ctrlY+44);
+            ctx.fillText('Мышь: кнопки на экране',W/2,ctrlY+66);
+            let promptY=H*0.82;
+            ctx.fillStyle='#ff4444'; ctx.font='bold 24px "Courier New"';
+            let pulse=Math.sin(Date.now()/500)*0.3+0.7; ctx.globalAlpha=pulse;
+            ctx.fillText('НАЖМИТЕ ENTER ИЛИ КЛИКНИТЕ',W/2,promptY); ctx.globalAlpha=1;
+            ctx.fillStyle='#aaa'; ctx.font='bold 16px "Courier New"'; ctx.fillText(`Текущая ночь: ${currentNight}`,W/2,promptY+38);
+            ctx.textAlign='start';
+        }
+
+        // ──────────────────────────── ЛОГИКА (сложность снижена) ───────
+        function moveAntagonist(ant) {
+            if (ant.moveCooldown>0) { ant.moveCooldown--; return; }
+            let rng=Math.random();
+            let moveChance = 0.2 * ant.aggression;
+            if (ant.name==='Мансур') moveChance *= 1.5;
+
+            if (rng < moveChance) {
+                if (ant.targetDoor==='vent') {
+                    ant.ventProgress += 7 * ant.aggression;
+                    if (ant.ventProgress >= ant.ventMax) { ant.atVent=true; ant.position=-3; }
+                    else if (ant.position>0) ant.position = Math.max(0, ant.position-1);
+                } else if (ant.atDoor===null && ant.position>0) {
+                    ant.position--;
+                    playStepSound();
+                    if (ant.position<=0) { ant.atDoor = ant.targetDoor==='left'?'left':'right'; ant.position=-1; }
+                } else if (ant.atDoor!==null && ant.position===-1) {
+                    let doorClosed = ant.atDoor==='left'? leftDoorClosed : rightDoorClosed;
+                    if (ant.name==='Мансур' && doorClosed && Math.random()<0.1) {
+                        triggerJumpscare(ant); return;
+                    }
+                    if (!doorClosed && !cameraOpen) { triggerJumpscare(ant); return; }
+                    if (ant.name==='Мансур' && !cameraOpen && viewDirection!==ant.atDoor && Math.random()<0.06) { triggerJumpscare(ant); return; }
+                }
+                ant.moveCooldown = Math.max(2, Math.floor(nightConfig.moveSpeed / ant.aggression));
+            } else if (ant.name==='Альберт Эйнштейн' && rng < moveChance+0.1 && ant.atDoor!==null) {
+                ant.atDoor=null; ant.position=1; ant.moveCooldown=Math.floor(nightConfig.moveSpeed*1.5);
+            }
+            if (ant.name==='Макс Планк' && Math.random()<0.02 && ant.position>2) {
+                ant.position -= 2; if(ant.position<0) ant.position=0; ant.moveCooldown=Math.floor(nightConfig.moveSpeed*2);
+            }
+            if (ant.name==='Нильс Бор' && ant.atDoor!==null && Math.random()<0.05) {
+                if (ant.atDoor==='left') leftLightOn=false; else rightLightOn=false;
+            }
+            if (ant.name==='Роберт Оппенгеймер' && Math.random()<0.03 && ant.position>1) {
+                power = Math.max(0, power-1.5);
+            }
+        }
+
+        function updateAli() {
+            if (ali.atVent && !ventFlapClosed && !cameraOpen && viewDirection!=='center') {
+                if (Math.random() < 0.03*ali.aggression) { triggerJumpscare(ali); return; }
+            }
+            if (ali.atVent && frontLightOn && viewDirection==='center') {
+                ali.atVent=false; ali.ventProgress=0; ali.position=6; ali.moveCooldown=Math.floor(nightConfig.moveSpeed*2); playStepSound();
+            }
+            if (ali.atVent && ventFlapClosed && Math.random()<0.02) { ali.atVent=false; ali.ventProgress=ali.ventMax*0.6; ali.position=6; }
+            if (cameraOpen && !ali.atVent && ali.position===6) {
+                ali.ventProgress += 1.5*ali.aggression*nightConfig.ventAggression;
+                if (ali.ventProgress>=ali.ventMax) { ali.atVent=true; ali.position=-3; }
+            }
+            if (!cameraOpen && !ali.atVent && ali.position===6) ali.ventProgress = Math.max(0, ali.ventProgress-0.2);
+            if (mansur.targetDoor==='vent' && !mansur.atVent && mansur.position===2) {
+                mansur.ventProgress += 2.0*mansur.aggression;
+                if (mansur.ventProgress>=mansur.ventMax) { mansur.atVent=true; mansur.position=-3; }
+            }
+        }
+
+        function triggerJumpscare(ant) {
+            gameState=STATE.JUMPSCARE; jumpscareTarget=ant; jumpscareTimer=110; shakeAmount=35;
+            playJumpscareSound(); leftLightOn=rightLightOn=frontLightOn=false; cameraOpen=false; viewDirection='center';
+        }
+
+        function checkDoorAttacks() {
+            for (let ant of antagonists) {
+                if (ant.atDoor==='left' && !leftDoorClosed && !cameraOpen && viewDirection!=='left') {
+                    if (Math.random() < 0.04*ant.aggression) { triggerJumpscare(ant); return true; }
+                }
+                if (ant.atDoor==='right' && !rightDoorClosed && !cameraOpen && viewDirection!=='right') {
+                    if (Math.random() < 0.04*ant.aggression) { triggerJumpscare(ant); return true; }
+                }
+            }
+            return false;
+        }
+
+        function updatePowerDrain() {
+            powerDrainTimer++;
+            if (powerDrainTimer>=12) {
+                powerDrainTimer=0;
+                let drain = 0;
+                if (leftDoorClosed) drain+=0.4;
+                if (rightDoorClosed) drain+=0.4;
+                if (leftLightOn && !leftDoorClosed) drain+=0.5;
+                if (rightLightOn && !rightDoorClosed) drain+=0.5;
+                if (frontLightOn) drain+=0.4;
+                if (cameraOpen) drain+=0.2;
+                if (nightConfig.teslaDrain && tesla.atDoor!==null) {
+                    let lightOn = tesla.atDoor==='left'?leftLightOn:rightLightOn;
+                    if (lightOn) drain+=0.7;
+                }
+                if (nightConfig.teslaDrain && tesla.position>=0 && tesla.position<=2) drain+=0.2;
+                if (mansur.position<=1 || mansur.atDoor) drain += 0.5;
+                drain *= nightConfig.powerDrainRate;
+                power = Math.max(0, power-drain);
+            }
+        }
+
+        function updateFlicker() {
+            if (Math.random()<nightConfig.flickerChance && !flickerActive && gameState===STATE.PLAYING) { flickerActive=true; flickerTimer=8; }
+            if (flickerActive) { flickerTimer--; if(flickerTimer<=0) flickerActive=false; }
+        }
+
+        function updateTeslaInterference() {
+            if (tesla.position>=0 && tesla.position<=3 && tesla.aggression>1.2) staticNoiseLevel=Math.min(1,staticNoiseLevel+0.08);
+            else staticNoiseLevel=Math.max(0,staticNoiseLevel-0.04);
+            if (cameraOpen && tesla.position<=2 && tesla.position>=0) staticNoiseLevel=Math.min(1,staticNoiseLevel+0.15);
+        }
+
+        function gameTick() {
+            if (gameState!==STATE.PLAYING && gameState!==STATE.CAMERAS) return;
+            let timeMult = cameraOpen?1.5:1.0;
+            gameTime += 1.4*timeMult;
+            if (gameTime >= nightConfig.nightLength) {
+                gameState=STATE.WIN; power=Math.max(power,0);
+                leftDoorClosed=rightDoorClosed=leftLightOn=rightLightOn=frontLightOn=false;
+                cameraOpen=false; ventFlapClosed=false; viewDirection='center';
+                playWinSound(); return;
+            }
+            if (power<=0) {
+                leftDoorClosed=rightDoorClosed=leftLightOn=rightLightOn=frontLightOn=ventFlapClosed=false;
+                if (Math.random()<0.08 && gameState===STATE.PLAYING) { triggerJumpscare(mansur); return; }
+            }
+            updateAli();
+            for (let a of antagonists) {
+                if (a.atDoor===null && a.position>0 && !a.atVent) moveAntagonist(a);
+            }
+            if (Math.random()<0.02 && einstein.atDoor===null && einstein.position>2) einstein.targetDoor = Math.random()<0.5?'left':'right';
+            if (mansur.atDoor===null && mansur.position>0) mansur.targetDoor = Math.random()<0.6?'left':'right';
+            if (checkDoorAttacks()) return;
+            updatePowerDrain(); updateFlicker(); updateTeslaInterference();
+            if (leftLightOn && !leftDoorClosed && viewDirection==='left') {
+                for (let a of antagonists) if (a.atDoor==='left' && a.name!=='Мансур' && Math.random()<0.3) { a.atDoor=null; a.position=1; a.moveCooldown=Math.floor(nightConfig.moveSpeed*1.6); }
+            }
+            if (rightLightOn && !rightDoorClosed && viewDirection==='right') {
+                for (let a of antagonists) if (a.atDoor==='right' && a.name!=='Мансур' && Math.random()<0.3) { a.atDoor=null; a.position=1; a.moveCooldown=Math.floor(nightConfig.moveSpeed*1.6); }
+            }
+        }
+
+        function render() {
+            ctx.clearRect(0,0,W,H);
+            if (gameState===STATE.LOBBY) { drawLobby(); return; }
+            let flickerDark = flickerActive?0.35:1; ctx.globalAlpha=flickerDark;
+            if (gameState===STATE.CAMERAS) {
+                drawOfficeBackground(); drawLeftDoor(); drawRightDoor(); drawVent(); drawDeskTablet(); drawOfficeButtons(); drawHUD(); drawCameraTablet();
+            } else if (gameState===STATE.JUMPSCARE) {
+                drawOfficeBackground(); drawLeftDoor(); drawRightDoor(); drawVent();
+                if(jumpscareTarget) drawJumpscareFace(jumpscareTarget);
+            } else if (gameState===STATE.PAUSED) {
+                drawOfficeBackground(); drawLeftDoor(); drawRightDoor(); drawVent(); drawDeskTablet(); drawOfficeButtons(); drawHUD(); drawPauseScreen();
+            } else if (gameState===STATE.PLAYING) {
+                drawOfficeBackground(); drawLeftDoor(); drawRightDoor(); drawVent(); drawDeskTablet(); drawOfficeButtons(); drawHUD();
+                if(leftLightOn && !leftDoorClosed) for(let a of antagonists) if(a.atDoor==='left') drawAntagonistAtDoor('left', a.color);
+                if(rightLightOn && !rightDoorClosed) for(let a of antagonists) if(a.atDoor==='right') drawAntagonistAtDoor('right', a.color);
+                if((ali.atVent||mansur.atVent) && (!ventFlapClosed||frontLightOn) && viewDirection==='center') drawAntagonistAtVent(ali.atVent?ali.color:mansur.color);
+                if(viewDirection==='left'){ ctx.strokeStyle='rgba(255,255,200,0.5)'; ctx.lineWidth=3; ctx.strokeRect(25,H*0.1,160,H*0.45); }
+                else if(viewDirection==='right'){ ctx.strokeStyle='rgba(255,255,200,0.5)'; ctx.lineWidth=3; ctx.strokeRect(W-185,H*0.1,160,H*0.45); }
+            }
+            ctx.globalAlpha=1;
+            if(power<=0 && gameState===STATE.PLAYING){ ctx.fillStyle='rgba(0,0,0,0.7)'; ctx.fillRect(0,0,W,H); }
+        }
+
+        function updateJumpscare() {
+            if (gameState===STATE.JUMPSCARE) {
+                jumpscareTimer--; shakeAmount=Math.max(0,shakeAmount-0.7);
+                if(jumpscareTimer<=0){ gameState=STATE.GAMEOVER; jumpscareTarget=null; shakeAmount=0; }
+            }
+        }
+
+        function gameLoop(ts) {
+            if (!lastTickTime) lastTickTime=ts;
+            let dt = ts-lastTickTime; lastTickTime=ts;
+            if (gameState===STATE.PLAYING || gameState===STATE.CAMERAS) {
+                tickAccumulator+=dt;
+                while(tickAccumulator>=TICK_INTERVAL){ tickAccumulator-=TICK_INTERVAL; gameTick(); if(gameState===STATE.JUMPSCARE||gameState===STATE.WIN||gameState===STATE.GAMEOVER) break; }
+            }
+            updateJumpscare();
+            monsterWiggle += 0.5;
+            render();
+            if (gameState===STATE.GAMEOVER) showMessage('ВЫ ПОГИБЛИ',`Ночь ${currentNight} провалена.`,'Попробовать снова',()=>restartNight());
+            else if (gameState===STATE.WIN) {
+                if(currentNight<5) showMessage('НОЧЬ ПРОЙДЕНА!',`Вы пережили ночь ${currentNight}.`,'Следующая ночь',()=>{currentNight++; startNight();});
+                else showMessage('ПОЗДРАВЛЯЕМ!','Вы прошли все 5 ночей!','Играть заново',()=>{currentNight=1; startNight();});
+            } else hideMessage();
+            requestAnimationFrame(gameLoop);
+        }
+
+        function showMessage(t,s,b,cb) {
+            messageDiv.innerHTML=`<div class="title">${t}</div><div class="sub">${s}</div><button id="msgBtn">${b}</button>`;
+            messageDiv.classList.add('visible'); overlay.classList.add('active');
+            document.getElementById('msgBtn').onclick=()=>{ hideMessage(); cb(); };
+        }
+        function hideMessage(){ messageDiv.classList.remove('visible'); messageDiv.innerHTML=''; overlay.classList.remove('active'); }
+
+        function restartNight() { initNight(); gameState=STATE.PLAYING; lastTickTime=performance.now(); tickAccumulator=0; hideMessage(); }
+        function startNight() { initNight(); gameState=STATE.PLAYING; lastTickTime=performance.now(); tickAccumulator=0; hideMessage(); initAudio(); startAmbient(); }
+
+        function initNight() {
+            nightConfig = getNightConfig(currentNight);
+            gameTime=0; power=MAX_POWER;
+            leftDoorClosed=rightDoorClosed=leftLightOn=rightLightOn=ventFlapClosed=frontLightOn=false;
+            viewDirection='center'; cameraOpen=false; currentCamera=0;
+            jumpscareTimer=0; jumpscareTarget=null; shakeAmount=0;
+            powerDrainTimer=0; staticNoiseLevel=0; flickerTimer=0; flickerActive=false;
+            tickAccumulator=0;
+            createAntagonists();
+            einstein.aggression=nightConfig.aggression; einstein.targetDoor=Math.random()<0.5?'left':'right'; einstein.moveCooldown=Math.floor(nightConfig.moveSpeed*3);
+            tesla.aggression=nightConfig.aggression*0.8; tesla.targetDoor='right'; tesla.moveCooldown=Math.floor(nightConfig.moveSpeed*3);
+            ali.aggression=nightConfig.aggression*0.65; ali.targetDoor='vent'; ali.ventMax=100/nightConfig.ventAggression; ali.ventProgress=0; ali.moveCooldown=Math.floor(nightConfig.moveSpeed*5);
+            planck.aggression=nightConfig.aggression*0.85; planck.targetDoor='left'; planck.moveCooldown=Math.floor(nightConfig.moveSpeed*4);
+            bohr.aggression=nightConfig.aggression*0.9; bohr.targetDoor='right'; bohr.moveCooldown=Math.floor(nightConfig.moveSpeed*3.5);
+            mansur.aggression=nightConfig.aggression*1.3; mansur.targetDoor='left'; mansur.moveCooldown=Math.floor(nightConfig.moveSpeed*2.5);
+            oppenheimer.aggression=nightConfig.aggression*0.95; oppenheimer.targetDoor='right'; oppenheimer.moveCooldown=Math.floor(nightConfig.moveSpeed*3.5);
+        }
+
+        createAntagonists(); nightConfig=getNightConfig(1);
+        gameState=STATE.LOBBY; lastTickTime=performance.now(); hideMessage();
+        requestAnimationFrame(gameLoop);
+        console.log('🎮 5 ночей у Альберта Эйнштейна Enhanced Horror – стало страшнее!');
+    })();
+</script>
+</body>
+</html>
